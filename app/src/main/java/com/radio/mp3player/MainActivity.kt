@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.content.ContentUris
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
@@ -85,7 +86,7 @@ class MainActivity : AppCompatActivity() {
                     val pathCol=c.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
                     while(c.moveToNext()) {
                         val id=c.getLong(idCol)
-                        val uri=Uri.withAppendedPath(collection,id)
+                        val uri=ContentUris.withAppendedId(collection,id)
                         result.put(JSONObject().put("id",id).put("uri",uri.toString()).put("name",c.getString(nameCol) ?: "Audio $id")
                             .put("size",c.getLong(sizeCol)).put("duration",c.getLong(durationCol))
                             .put("type",c.getString(mimeCol) ?: "audio/*").put("path",if(pathCol>=0)c.getString(pathCol) ?: "" else ""))
