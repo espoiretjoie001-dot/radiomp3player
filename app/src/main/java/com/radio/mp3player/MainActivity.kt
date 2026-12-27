@@ -1,5 +1,5 @@
 package com.radio.mp3player
-import androidx.documentfile.provider.DocumentFile
+
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
@@ -32,7 +32,6 @@ class MainActivity : AppCompatActivity() {
             settings.allowFileAccess = true
             settings.allowContentAccess = true
             settings.allowUniversalAccessFromFileURLs = true
-            // مهم عشان يشغل content://
             settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         }
 
@@ -40,7 +39,6 @@ class MainActivity : AppCompatActivity() {
         webView.webViewClient = WebViewClient()
 
         webView.webChromeClient = object : WebChromeClient() {
-            // لاختيار ملفات متعددة - شغال عندك أصلاً
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>?,
@@ -71,7 +69,6 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl("file:///android_asset/www/index.html")
     }
 
-    // للتواصل من الجافاسكريبت
     inner class FolderPickerBridge {
         @JavascriptInterface
         fun chooseFolder() {
@@ -124,16 +121,14 @@ class MainActivity : AppCompatActivity() {
         val treeUri = data.data!!
         Log.d(TAG, "Selected folder: $treeUri")
 
-        // 1. احفظ الصلاحية بشكل دائم
         try {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             contentResolver.takePersistableUriPermission(treeUri, flags)
             Log.d(TAG, "Persistable permission granted")
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to persist permission, continuing anyway: $e")
+            Log.w(TAG, "Failed to persist permission: $e")
         }
 
-        // 2. اقرأ الملفات في Thread منفصل عشان ما يجمد الواجهة
         Thread {
             val result = readFolderRecursive(treeUri)
             val errorMsg = if (result.length() == 0) "لا توجد ملفات صوتية في هذا المجلد" else null
@@ -144,7 +139,6 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    // الدالة الجديدة: تستخدم DocumentFile بدل DocumentsContract
     private fun readFolderRecursive(treeUri: Uri): JSONArray {
         val output = JSONArray()
         val visitedUris = mutableSetOf<Uri>()
@@ -159,24 +153,22 @@ class MainActivity : AppCompatActivity() {
         visitedUris: MutableSet<Uri>,
         depth: Int
     ) {
-        // منع التكرار اللانهائي لو في رابط دائري
         if (!visitedUris.add(treeUri) || depth > 5) return
 
         try {
-            val documentFile = DocumentFile.fromTreeUri(this, treeUri)
+            val documentFile: DocumentFile? = DocumentFile.fromTreeUri(this, treeUri)
             if (documentFile == null || !documentFile.isDirectory) {
                 Log.w(TAG, "Invalid directory: $treeUri")
                 return
             }
 
-            val files = documentFile.listFiles()
+            val files: Array<DocumentFile> = documentFile.listFiles()
             Log.d(TAG, "Scanning ${documentFile.name}: ${files.size} items")
 
-            for (file in files) {
+            for (file: DocumentFile in files) {
                 try {
                     when {
                         file.isDirectory -> {
-                            // ادخل المجلدات الفرعية
                             readFolderContents(file.uri, output, visitedUris, depth + 1)
                         }
                         file.isFile && isAudioFile(file.name, file.type) -> {
@@ -188,7 +180,7 @@ class MainActivity : AppCompatActivity() {
                                 put("uri", file.uri.toString())
                             }
                             output.put(item)
-                            Log.d(TAG, "Found audio: ${file.name}")
+                            Log.d(TAG, "Added: ${file.name}")
                         }
                     }
                 } catch (e: Exception) {
