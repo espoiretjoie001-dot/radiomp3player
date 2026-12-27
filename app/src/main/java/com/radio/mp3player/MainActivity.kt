@@ -3,10 +3,8 @@ package com.radio.mp3player
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
-import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
-import android.provider.DocumentsContract
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
@@ -14,6 +12,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
+import androidx.documentfile.provider.DocumentFile
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -33,12 +32,15 @@ class MainActivity : AppCompatActivity() {
             settings.allowFileAccess = true
             settings.allowContentAccess = true
             settings.allowUniversalAccessFromFileURLs = true
+            // مهم عشان يشغل content://
+            settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         }
 
         webView.addJavascriptInterface(FolderPickerBridge(), "AndroidFolderPicker")
         webView.webViewClient = WebViewClient()
 
         webView.webChromeClient = object : WebChromeClient() {
+            // لاختيار ملفات متعددة - شغال عندك أصلاً
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>?,
@@ -69,6 +71,7 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl("file:///android_asset/www/index.html")
     }
 
+    // للتواصل من الجافاسكريبت
     inner class FolderPickerBridge {
         @JavascriptInterface
         fun chooseFolder() {
@@ -85,7 +88,7 @@ class MainActivity : AppCompatActivity() {
                     startActivityForResult(intent, FOLDER_REQUEST)
                 } catch (e: Exception) {
                     Log.e(TAG, "Folder picker failed", e)
-                    sendFolderResult(JSONArray().toString(), "Failed to open folder picker")
+                    sendFolderResult(JSONArray().toString(), "فشل فتح نافذة اختيار المجلد")
                 }
             }
         }
@@ -114,139 +117,101 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleFolderResult(resultCode: Int, data: Intent?) {
         if (resultCode != Activity.RESULT_OK || data?.data == null) {
-            sendFolderResult(JSONArray().toString(), "No folder selected")
+            sendFolderResult(JSONArray().toString(), "لم يتم اختيار مجلد")
             return
         }
 
         val treeUri = data.data!!
+        Log.d(TAG, "Selected folder: $treeUri")
 
-        // مهم جداً: احفظ الصلاحية بشكل دائم
+        // 1. احفظ الصلاحية بشكل دائم
         try {
-            contentResolver.takePersistableUriPermission(
-                treeUri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            )
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            contentResolver.takePersistableUriPermission(treeUri, flags)
+            Log.d(TAG, "Persistable permission granted")
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to persist permission: $e")
-            // نكمل عادي، الصلاحية المؤقتة تكفي للجلسة الحالية
+            Log.w(TAG, "Failed to persist permission, continuing anyway: $e")
         }
 
+        // 2. اقرأ الملفات في Thread منفصل عشان ما يجمد الواجهة
         Thread {
-            val files = JSONArray()
-            var errorMsg: String? = null
-
-            try {
-                val rootId = DocumentsContract.getTreeDocumentId(treeUri)
-                val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootId)
-                val count = readFolder(treeUri, rootUri, files, mutableSetOf())
-                
-                if (count == 0) {
-                    errorMsg = "No audio files found in this folder"
-                }
-
-            } catch (e: Exception) {
-                Log.e(TAG, "Error reading folder", e)
-                errorMsg = "Error: ${e.localizedMessage}"
-            }
+            val result = readFolderRecursive(treeUri)
+            val errorMsg = if (result.length() == 0) "لا توجد ملفات صوتية في هذا المجلد" else null
 
             runOnUiThread {
-                sendFolderResult(files.toString(), errorMsg)
+                sendFolderResult(result.toString(), errorMsg)
             }
         }.start()
     }
 
-    private fun readFolder(
+    // الدالة الجديدة: تستخدم DocumentFile بدل DocumentsContract
+    private fun readFolderRecursive(treeUri: Uri): JSONArray {
+        val output = JSONArray()
+        val visitedUris = mutableSetOf<Uri>()
+        readFolderContents(treeUri, output, visitedUris, 0)
+        Log.d(TAG, "Total audio files found: ${output.length()}")
+        return output
+    }
+
+    private fun readFolderContents(
         treeUri: Uri,
-        folderUri: Uri,
         output: JSONArray,
-        visited: MutableSet<String>
-    ): Int {
-        val parentId = DocumentsContract.getDocumentId(folderUri)
-        if (!visited.add(parentId)) return 0
+        visitedUris: MutableSet<Uri>,
+        depth: Int
+    ) {
+        // منع التكرار اللانهائي لو في رابط دائري
+        if (!visitedUris.add(treeUri) || depth > 5) return
 
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
-        val projection = arrayOf(
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE,
-            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-            DocumentsContract.Document.COLUMN_SIZE
-        )
+        try {
+            val documentFile = DocumentFile.fromTreeUri(this, treeUri)
+            if (documentFile == null || !documentFile.isDirectory) {
+                Log.w(TAG, "Invalid directory: $treeUri")
+                return
+            }
 
-        var fileCount = 0
+            val files = documentFile.listFiles()
+            Log.d(TAG, "Scanning ${documentFile.name}: ${files.size} items")
 
-        contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
-            val idColumn = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameColumn = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeColumn = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            val dateColumn = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
-            val sizeColumn = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-
-            while (c.moveToNext()) {
+            for (file in files) {
                 try {
-                    val id = c.getString(idColumn)
-                    val name = c.getString(nameColumn) ?: continue
-                    val mime = c.getString(mimeColumn) ?: ""
-
-                    val modified = if (dateColumn >= 0 && !c.isNull(dateColumn)) {
-                        c.getLong(dateColumn)
-                    } else System.currentTimeMillis()
-
-                    val size = if (sizeColumn >= 0 && !c.isNull(sizeColumn)) {
-                        c.getLong(sizeColumn)
-                    } else 0L
-
-                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                        val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
-                        fileCount += readFolder(treeUri, childUri, output, visited)
-                    } else if (isAudioFile(name, mime)) {
-                        val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
-                        
-                        // نرسل الـ Uri فقط - بدون قراءة المحتوى
-                        val item = JSONObject().apply {
-                            put("name", name)
-                            put("type", audioMime(name, mime))
-                            put("lastModified", modified)
-                            put("size", size)
-                            put("uri", fileUri.toString())
+                    when {
+                        file.isDirectory -> {
+                            // ادخل المجلدات الفرعية
+                            readFolderContents(file.uri, output, visitedUris, depth + 1)
                         }
-                        output.put(item)
-                        fileCount++
+                        file.isFile && isAudioFile(file.name, file.type) -> {
+                            val item = JSONObject().apply {
+                                put("name", file.name)
+                                put("type", file.type ?: "audio/*")
+                                put("lastModified", file.lastModified())
+                                put("size", file.length())
+                                put("uri", file.uri.toString())
+                            }
+                            output.put(item)
+                            Log.d(TAG, "Found audio: ${file.name}")
+                        }
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Skipping file due to error: $e")
+                    Log.w(TAG, "Error reading file: ${file.name}", e)
                 }
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error reading folder: $treeUri", e)
         }
-        return fileCount
     }
 
-    private fun isAudioFile(name: String, mime: String): Boolean {
+    private fun isAudioFile(name: String?, mime: String?): Boolean {
+        if (name == null) return false
         val ext = name.substringAfterLast('.', "").lowercase()
-        return mime.startsWith("audio/") || ext in AUDIO_EXTENSIONS
-    }
-
-    private fun audioMime(name: String, original: String): String {
-        if (original.startsWith("audio/")) return original
-        return when (name.substringAfterLast('.', "").lowercase()) {
-            "mp3" -> "audio/mpeg"
-            "m4a" -> "audio/mp4"
-            "aac" -> "audio/aac"
-            "wav" -> "audio/wav"
-            "ogg", "opus" -> "audio/ogg"
-            "flac" -> "audio/flac"
-            "wma" -> "audio/x-ms-wma"
-            else -> "audio/*"
-        }
+        return mime?.startsWith("audio/") == true || ext in AUDIO_EXTENSIONS
     }
 
     private fun sendFolderResult(json: String, error: String? = null) {
         val escapedJson = JSONObject.quote(json)
         val escapedError = if (error != null) JSONObject.quote(error) else "null"
-        webView.evaluateJavascript(
-            "window.onAndroidFolderFiles($escapedJson, $escapedError)",
-            null
-        )
+        val js = "window.onAndroidFolderFiles($escapedJson, $escapedError)"
+        Log.d(TAG, "Sending to JS: ${json.length} chars")
+        webView.evaluateJavascript(js, null)
     }
 
     @Deprecated("Deprecated in Java")
@@ -262,6 +227,6 @@ class MainActivity : AppCompatActivity() {
         private const val TAG = "RadioMP3Player"
         private const val FILE_REQUEST = 1001
         private const val FOLDER_REQUEST = 1002
-        private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "wav", "ogg", "flac", "opus", "wma")
+        private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "wav", "ogg", "flac", "opus", "wma", "aiff", "amr")
     }
 }
